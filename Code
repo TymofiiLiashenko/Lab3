@@ -1,0 +1,209 @@
+# Стеганографія: приховування тексту в зображенні (LSB). Демонстрація: створюємо зображення, ховаємо текст (приклад персональних даних), витягуємо, робимо аналіз змін.
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+import os, math, sys
+import numpy as np
+
+# Папка для збереження результатів
+out_dir = "/mnt/data/stego_demo"
+os.makedirs(out_dir, exist_ok=True)
+
+# --- Крок 0: Параметри та тестові дані (замініть на свої персональні дані для локального запуску) ---
+cover_size = (400, 300)  # ширина, висота
+cover_path = os.path.join(out_dir, "cover.png")
+stego_path = os.path.join(out_dir, "stego.png")
+diff_path = os.path.join(out_dir, "diff.png")
+
+# Приклад "особистих даних" — ви можете замінити рядок на ваші дані при тестуванні локально
+secret_message = "Ім'я: Іван; ДН: 15.03.1995; Email: ivan@example.com"
+
+# --- Крок 1: Створимо просте "cover" зображення (градієнт + текст) ---
+W, H = cover_size
+cover = Image.new("RGB", (W,H))
+pixels = cover.load()
+for y in range(H):
+    for x in range(W):
+        # градієнт + трохи візерунку
+        r = (x * 255) // max(1, W-1)
+        g = (y * 255) // max(1, H-1)
+        b = ((x+y) * 128) // (W+H-2)
+        pixels[x,y] = (r,g,b)
+
+# додамо текст зверху, щоб зробити картинку "реалістичнішою"
+draw = ImageDraw.Draw(cover)
+try:
+    # спробуємо системний шрифт, якщо є
+    font = ImageFont.truetype("DejaVuSans.ttf", 18)
+except Exception:
+    font = ImageFont.load_default()
+draw.text((10,10), "Cover image for steganography demo", fill=(255,255,255), font=font)
+
+cover.save(cover_path, "PNG")
+
+# --- Допоміжні функції: конвертація тексту <-> бітстрінг ---
+def text_to_bits(s, encoding='utf-8', errors='surrogatepass'):
+    b = s.encode(encoding, errors)
+    return ''.join(f"{byte:08b}" for byte in b)
+
+def bits_to_text(bstr, encoding='utf-8', errors='surrogatepass'):
+    # обтинемо до кратного 8
+    if len(bstr) % 8 != 0:
+        bstr = bstr[:len(bstr) - (len(bstr) % 8)]
+    bytes_list = [int(bstr[i:i+8], 2) for i in range(0, len(bstr), 8)]
+    return bytes(bytes_list).decode(encoding, errors)
+
+# --- Етап 2: реалізація hide_message() та extract_message() ---
+def hide_message(cover_img: Image.Image, message: str, bits_per_channel=1) -> Image.Image:
+    """
+    Ховає message у cover_img, замінюючи молодші біти у кольорах RGB.
+    bits_per_channel: скільки младших бітів використовувати з кожного каналу (1..3 рекомендовано).
+    Повертає нове Image.
+    Формат зберігання: перші 32 біти — довжина повідомлення в бітах (unsigned int), далі самі біти.
+    """
+    if bits_per_channel < 1 or bits_per_channel > 3:
+        raise ValueError("bits_per_channel має бути 1..3")
+    w,h = cover_img.size
+    max_capacity = w * h * 3 * bits_per_channel  # бітів
+    bits = text_to_bits(message)
+    header = f"{len(bits):032b}"  # 32-бітний заголовок з довжиною
+    payload = header + bits
+    if len(payload) > max_capacity:
+        raise ValueError(f"Повідомлення замале для зображення. Потрібно <= {max_capacity} біт, маємо {len(payload)}")
+    out = cover_img.copy()
+    pixels = out.load()
+    idx = 0
+    for y in range(h):
+        for x in range(w):
+            if idx >= len(payload):
+                break
+            r,g,b = pixels[x,y]
+            channels = [r,g,b]
+            new_channels = []
+            for ci, ch in enumerate(channels):
+                for bit_i in range(bits_per_channel):
+                    if idx < len(payload):
+                        # встановлюємо відповідний молодший біт (bit_i) зі значення payload[idx]
+                        bit_val = int(payload[idx])
+                        # очистити відповідний біт у ch і встановити
+                        mask = ~(1 << bit_i) & 0xFF
+                        ch = (ch & mask) | (bit_val << bit_i)
+                        idx += 1
+                new_channels.append(ch)
+            pixels[x,y] = tuple(new_channels)
+        if idx >= len(payload):
+            break
+    return out
+
+def extract_message(stego_img: Image.Image, bits_per_channel=1) -> str:
+    w,h = stego_img.size
+    pixels = stego_img.load()
+    bits = []
+    # зчитуємо 32 біти заголовка спочатку
+    header_bits = ""
+    idx = 0
+    total_bits_needed = None
+    # два проходи: спочатку зберемо 32 біти заголовка, потім знаємо довжину
+    for y in range(h):
+        for x in range(w):
+            r,g,b = pixels[x,y]
+            channels = [r,g,b]
+            for ch in channels:
+                for bit_i in range(bits_per_channel):
+                    bit = (ch >> bit_i) & 1
+                    if idx < 32:
+                        header_bits += str(bit)
+                        idx += 1
+                    else:
+                        # записуємо у загальний массив
+                        bits.append(str(bit))
+                        idx += 1
+                    if idx == 32:
+                        # коли зібрано заголовок - розрахуємо скільки нам треба
+                        total_bits_needed = int(header_bits, 2)
+                    if total_bits_needed is not None and len(bits) >= total_bits_needed:
+                        # достатньо
+                        payload_bits = ''.join(bits)[:total_bits_needed]
+                        return bits_to_text(payload_bits)
+    # якщо дійшли сюди — можливо даних замало
+    if total_bits_needed is None:
+        raise ValueError("Не вдалося прочитати заголовок - зашумлене або некоректне зображення")
+    payload_bits = ''.join(bits)[:total_bits_needed]
+    return bits_to_text(payload_bits)
+
+# --- Етап 3: Демонстрація: ховаємо secret_message у cover і витягуємо назад ---
+bits_per_channel = 1  # мінімальний варіант (менше помітно, менші зміни)
+stego = hide_message(cover, secret_message, bits_per_channel=bits_per_channel)
+stego.save(stego_path, "PNG")
+
+# Витягуємо
+extracted = extract_message(stego, bits_per_channel=bits_per_channel)
+
+# --- Етап 4: Аналіз змін (розмір файлу, візуальні відмінності) ---
+def file_size(path):
+    return os.path.getsize(path)
+
+# збережемо зображення різниці
+diff = ImageChops.difference(cover.convert("RGB"), stego.convert("RGB"))
+# для зручності масштабуємо різницю — але зберігаємо оригінал також
+diff.save(diff_path, "PNG")
+
+# обчислюємо MSE та PSNR
+def mse(img1, img2):
+    a = np.array(img1).astype(np.float64)
+    b = np.array(img2).astype(np.float64)
+    mse_val = np.mean((a - b) ** 2)
+    return mse_val
+
+def psnr(img1, img2):
+    mse_val = mse(img1, img2)
+    if mse_val == 0:
+        return float('inf')
+    PIXEL_MAX = 255.0
+    return 20 * math.log10(PIXEL_MAX / math.sqrt(mse_val))
+
+cover_img = cover.convert("RGB")
+stego_img = stego.convert("RGB")
+mse_val = mse(cover_img, stego_img)
+psnr_val = psnr(cover_img, stego_img)
+
+# Результати
+results = {
+    "cover_path": cover_path,
+    "stego_path": stego_path,
+    "diff_path": diff_path,
+    "cover_filesize": file_size(cover_path),
+    "stego_filesize": file_size(stego_path),
+    "message_original": secret_message,
+    "message_extracted": extracted,
+    "bits_per_channel": bits_per_channel,
+    "capacity_bits": cover_size[0]*cover_size[1]*3*bits_per_channel,
+    "message_length_bits": len(text_to_bits(secret_message)),
+    "mse": mse_val,
+    "psnr": psnr_val
+}
+
+# Вивід результатів
+print("=== РЕЗУЛЬТАТИ СТЕГАНОГРАФІЇ ===")
+print(f"Cover image: {results['cover_path']} ({results['cover_filesize']} bytes)")
+print(f"Stego image:  {results['stego_path']} ({results['stego_filesize']} bytes)")
+print(f"Diff image:   {results['diff_path']}")
+print()
+print("Повідомлення (оригінал):", results['message_original'])
+print("Повідомлення (витягнуте):", results['message_extracted'])
+print(f"Використано біт/канал: {results['bits_per_channel']}")
+print(f"Місткість (біт): {results['capacity_bits']}")
+print(f"Довжина повідомлення (біт): {results['message_length_bits']}")
+print(f"MSE між cover та stego: {results['mse']:.6f}")
+print(f"PSNR між cover та stego: {results['psnr']:.3f} dB")
+
+# Покажемо невеликі прев'ю (відображення в ноутбуці)
+display(cover.resize((400,300)))
+display(stego.resize((400,300)))
+display(diff.resize((400,300)))
+
+# Посилання на файли для завантаження
+print("\nФайли збережено в каталозі:", out_dir)
+print(f"[Download cover](/mnt/data/stego_demo/cover.png)")
+print(f"[Download stego](/mnt/data/stego_demo/stego.png)")
+print(f"[Download diff](/mnt/data/stego_demo/diff.png)")
+
+results
